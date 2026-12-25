@@ -1,0 +1,9 @@
+{
+  "name": "tripwire",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": {
+    "name": "tripwire"
+  },
+  "description": "Local session telemetry, pre-edit read checks, opt-in benchmark baseline comparisons, opt-in diff review helpers, and top-down plain-English developer explanations."
+}
