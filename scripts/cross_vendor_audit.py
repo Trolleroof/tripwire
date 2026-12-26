@@ -25,7 +25,7 @@ from typing import Any
 from common import load_config
 
 SECRET_FILE_RE = re.compile(
-    r"(^|/)\.env(\.|$)|\.pem$|\.key$|id_rsa|credentials\.json|secrets?\.(json|ya?ml|toml)$",
+    r"(^|/)(?:\.tripwire\.json|\.claude/tripwire[^/]*)$|(^|/)\.env(\.|$)|\.pem$|\.key$|id_rsa|credentials\.json|secrets?\.(json|ya?ml|toml)$",
     re.IGNORECASE,
 )
 
@@ -101,7 +101,8 @@ def collect_specs(cwd: str, spec_files: list[str], max_chars_per_file: int = 800
     parts: list[str] = []
     for rel in spec_files:
         p = (root / rel) if not Path(rel).is_absolute() else Path(rel)
-        if p.is_file() and not SECRET_FILE_RE.search(str(p)):
+        if (p.is_file() and p.resolve().is_relative_to(root.resolve())
+                and not SECRET_FILE_RE.search(str(p)) and not SECRET_FILE_RE.search(str(p.resolve()))):
             found.append(rel)
             text = p.read_text(encoding="utf-8", errors="replace")
             if len(text) > max_chars_per_file:
@@ -110,12 +111,16 @@ def collect_specs(cwd: str, spec_files: list[str], max_chars_per_file: int = 800
     return ("\n\n".join(parts) if parts else "(No spec/design files found.)"), found
 
 
-def load_smoke_summary(cwd: str, cfg: dict[str, Any]) -> str:
-    rel = (cfg.get("smoke_gate") or {}).get("baseline_path", ".claude/tripwire-smoke-baseline.json")
-    p = Path(cwd) / rel
-    if p.is_file():
-        return p.read_text(encoding="utf-8", errors="replace")
-    return "(No smoke-profile metrics recorded.)"
+def load_smoke_summary(cwd: str, cfg: dict[str, Any]) -> dict[str, float]:
+    rel = cfg["smoke_gate"]["baseline_path"]
+    p = (Path(cwd) / rel).resolve()
+    if not p.is_relative_to(Path(cwd).resolve()) or not p.is_file():
+        return {}
+    data = json.loads(p.read_text(encoding="utf-8"))
+    metrics = data.get("metrics", {})
+    allowed = ("step_time_ms", "wall_time_ms", "trainable_params", "grad_norm",
+               "nonzero_grad_ratio", "loss", "tokens_per_sec")
+    return {k: metrics[k] for k in allowed if type(metrics.get(k)) in (int, float)}
 
 
 def build_package(
@@ -134,7 +139,7 @@ def build_package(
 
     prompt = AUDIT_PROMPT_TEMPLATE.format(
         spec_text=spec_text,
-        smoke_text=smoke_text,
+        smoke_text=json.dumps(smoke_text),
         diff_text=diff_text or "(Empty git diff.)",
     )
     return {
@@ -144,6 +149,7 @@ def build_package(
         "included_spec_files": included_spec_files,
         "diff_chars": len(diff_text),
         "prompt_chars": len(prompt),
+        "smoke_metrics": smoke_text,
         "prompt": prompt,
     }
 
@@ -204,6 +210,7 @@ def main() -> int:
     if not args.confirm:
         manifest = {
             "mode": "dry_run",
+            "smoke_metrics": pkg["smoke_metrics"],
             "provider": provider,
             "available_providers": available,
             "included_diff_files": pkg["included_diff_files"],
@@ -222,6 +229,7 @@ def main() -> int:
             if pkg["excluded_secret_files"]:
                 print(f"Excluded secret-like files: {pkg['excluded_secret_files']}")
             print(f"Spec files: {pkg['included_spec_files']}")
+            print("Smoke metrics:", pkg["smoke_metrics"])
             print(f"Payload size: {pkg['prompt_chars']} chars (zero Claude chat history included)")
             print("Ask the user for approval before re-running with --confirm.")
             if args.print_prompt:

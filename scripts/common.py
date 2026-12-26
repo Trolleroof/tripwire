@@ -141,10 +141,8 @@ def find_recent_transcripts(cwd: str | None = None, limit: int = 5) -> list[Path
         return []
     files = list(projects_dir.glob("*/*.jsonl"))
     if cwd:
-        slug = cwd.replace("/", "-").replace("_", "-")
-        matching = [f for f in files if slug.lstrip("-") in f.parent.name]
-        if matching:
-            files = matching
+        slug = str(Path(cwd).resolve()).replace("/", "-").replace("_", "-").replace(".", "-")
+        files = [f for f in files if f.parent.name == slug]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files[:limit]
 

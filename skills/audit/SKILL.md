@@ -19,7 +19,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/cross_vendor_audit.py" --cwd "$(pwd)"
 
 Show the dry-run summary and confirm:
 1. Target CLI (`gemini` or `codex`).
-2. Exact diff files, spec files, and character count (`.env` and secret-like files are excluded).
+2. Exact diff files, spec files, smoke metric values, and character count (`.env` and secret-like files are excluded).
 
 Wait for approval before passing `--confirm`.
 

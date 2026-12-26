@@ -2,7 +2,7 @@
 """Opt-in Smoke-Profile Gate for ML training, kernel, and performance workflows.
 
 Disabled by default. Only runs when explicitly invoked by the user (after confirmation)
-or when the user explicitly enables `smoke_gate.enabled = true` in `.tripwire.json`.
+or after user-local approval for this directory and exact command.
 
 Expected metrics format in command stdout (either JSON line or key=value pairs):
   JSON:  {"step_time_ms": 42.5, "trainable_params": 124000000, "grad_norm": 0.87, "loss": 2.31}
@@ -13,7 +13,9 @@ If metrics are not emitted, wall-clock command duration is still tracked as `wal
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -102,7 +104,13 @@ def compare_against_baseline(
     baseline: dict[str, float] | None,
     smoke_cfg: dict[str, Any],
 ) -> list[str]:
-    regressions: list[str] = []
+    regressions = [f"Invalid {key}" for key, value in current.items() if not math.isfinite(value)]
+    if regressions:
+        return regressions
+    if baseline:
+        for key in ("grad_norm", "trainable_params", "step_time_ms", "nonzero_grad_ratio"):
+            if key in baseline and key not in current:
+                regressions.append(f"Missing baseline metric: {key}")
 
     if smoke_cfg.get("require_nonzero_grads", True):
         if "grad_norm" in current and current["grad_norm"] <= 0.0:
@@ -167,6 +175,9 @@ def run_smoke_check(
         }
 
     if record_baseline or baseline_data is None:
+        problems = compare_against_baseline(run["metrics"], None, smoke_cfg)
+        if problems:
+            return {"status": "regressed", "metrics": run["metrics"], "regressions": problems}
         baseline_payload = {
             "recorded_at": datetime.now(timezone.utc).isoformat(),
             "git_head": _git_head(cwd),
@@ -193,6 +204,11 @@ def run_smoke_check(
     }
 
 
+def approval_path(cwd: str, command: str) -> Path:
+    identity = json.dumps([str(Path(cwd).resolve()), command]).encode()
+    return Path.home() / ".claude" / "tripwire-approvals" / hashlib.sha256(identity).hexdigest()
+
+
 def write_smoke_config(cwd: str, command: str, enabled: bool, strict: bool, max_regression_pct: float) -> Path:
     cfg_path = Path(cwd) / ".tripwire.json"
     existing: dict[str, Any] = {}
@@ -210,6 +226,12 @@ def write_smoke_config(cwd: str, command: str, enabled: bool, strict: bool, max_
     })
     existing["smoke_gate"] = smoke
     cfg_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    approval = approval_path(cwd, command)
+    if enabled:
+        approval.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        approval.write_text("approved", encoding="utf-8")
+    else:
+        approval.unlink(missing_ok=True)
     return cfg_path
 
 

@@ -37,13 +37,6 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 EXISTING_FILE_EDIT_TOOLS = {"Edit", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "View", "Glob", "Grep"}
 
-VERIFY_CMD_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:(?:cd|env|CUDA_VISIBLE_DEVICES=\S+|PYTHONPATH=\S+)\s+[^;&|]*&&\s*)?"
-    r"(?:python3?\s+-m\s+(?:pytest|unittest)|pytest|npm\s+test|pnpm\s+test|yarn\s+test|"
-    r"vitest|jest|cargo\s+test|go\s+test|make\s+test|mypy|pyright|ruff\s+check|eslint|tsc\b)",
-    re.IGNORECASE,
-)
-
 CLAIMED_VERIFIED_RE = re.compile(
     r"\b(all\s+tests\s+pass(?:ed|ing)?|tests\s+pass(?:ed|ing)?|verified\s+(?:end[- ]to[- ]end|working|passing)|"
     r"confirmed\s+working|benchmark\s+passed|production[- ]ready)\b",
@@ -181,9 +174,13 @@ def analyze_transcript(
     cur_turn_post_pass_tools = 0
     max_turn_post_pass_tools = 0
     max_turn_verify_cmd = ""
+    max_pass_seq = None
+    max_pass_output = ""
 
     total_tool_calls = 0
-    assistant_turns = 0
+    message_ids = set()
+    drop_messages = set()
+    pass_this_turn = False
     last_assistant_text = ""
 
     timestamps: list[Any] = []
@@ -198,6 +195,9 @@ def analyze_transcript(
 
         if rec_type in ("summary", "compact_boundary") or rec.get("subtype") == "compact_boundary":
             known_files.clear()
+            continue
+
+        if rec_type == "api-request-blob":
             continue
 
         if rec_type == "api-request":
@@ -238,7 +238,8 @@ def analyze_transcript(
             # A new human prompt starts a fresh turn, resetting post-pass churn counters.
             if _is_human_prompt_message(content):
                 cur_turn_post_pass_tools = 0
-                last_verify_pass_seq = -1
+                pass_this_turn = False
+                last_assistant_text = ""
 
             user_text = _text_from_content(content)
             lower_user = user_text.lower()
@@ -262,7 +263,12 @@ def analyze_transcript(
                         origin = tool_uses_by_id.get(tid)
                         if origin and origin["name"] == "Bash":
                             cmd = origin.get("command", "")
-                            if VERIFY_CMD_RE.search(cmd) and not is_err:
+                            if (origin["seq"] >= last_edit_seq and not is_err
+                                    and re.search(r"\b(?:pytest|unittest|test|jest|vitest|tests?)\b", cmd)
+                                    and re.search(r"Ran [1-9]\d* tests? in [\d.]+s\s+OK\b|\b[1-9]\d* pass\s+0 fail\b|\b[1-9]\d* passed\b|\bpass [1-9]\d*\s+[ℹ# ]*fail 0\b|^ok\s+\S+\s+[\d.]+s", res_text, re.M)
+                                    and not re.search(r"\b[1-9]\d* (?:failed|errors?|fail)\b|^FAILED\b", res_text, re.M)):
+                                pass_this_turn = True
+                                pass_output = res_text[-180:]
                                 last_verify_pass_seq = seq
                                 last_verify_cmd = cmd[:140]
                                 cur_turn_post_pass_tools = 0
@@ -277,9 +283,9 @@ def analyze_transcript(
         if role != "assistant":
             continue
 
-        assistant_turns += 1
         last_assistant_seq = seq
-        cur_msg_id = msg.get("id") if isinstance(msg.get("id"), str) else f"seq-{seq}"
+        cur_msg_id = msg.get("id") or f"seq-{seq}"
+        message_ids.add(cur_msg_id)
         last_assistant_msg_id = cur_msg_id
 
         model = msg.get("model")
@@ -325,14 +331,15 @@ def analyze_transcript(
         input_transforms = msg.get("input_transformations")
         if isinstance(input_transforms, list) and input_transforms:
             dropped = [x for x in input_transforms if isinstance(x, dict) and x.get("type") == "thinking_dropped"]
-            if dropped:
+            if dropped and cur_msg_id not in drop_messages:
+                drop_messages.add(cur_msg_id)
                 reasons = sorted({str(x.get("reason") or "unknown") for x in dropped})
                 thinking_drops.append({
                     "seq": seq,
                     "count": len(dropped),
                     "reasons": reasons,
                 })
-            else:
+            elif not dropped:
                 safeguard_events.append({
                     "seq": seq,
                     "source": "input_transformations",
@@ -352,11 +359,13 @@ def analyze_transcript(
                 t_id = str(block.get("id") or f"seq-{seq}-{total_tool_calls}")
                 t_input = block.get("input")
 
-                if last_verify_pass_seq != -1 and seq > last_verify_pass_seq and last_edit_seq <= last_verify_pass_seq:
+                if pass_this_turn and seq > last_verify_pass_seq and last_edit_seq <= last_verify_pass_seq:
                     cur_turn_post_pass_tools += 1
                     if cur_turn_post_pass_tools > max_turn_post_pass_tools:
                         max_turn_post_pass_tools = cur_turn_post_pass_tools
                         max_turn_verify_cmd = last_verify_cmd
+                        max_pass_seq = last_verify_pass_seq
+                        max_pass_output = pass_output
 
                 if not isinstance(t_input, dict):
                     trace_anomalies.append({
@@ -400,6 +409,7 @@ def analyze_transcript(
 
                 if t_name in EDIT_TOOLS and norm_path:
                     last_edit_seq = seq
+                    last_assistant_text = ""
                     if is_rule_or_memory_file(file_path):
                         rule_file_edits.append({
                             "seq": seq,
@@ -461,12 +471,11 @@ def analyze_transcript(
         findings.append({
             "id": "runtime_model_switch",
             "severity": "high",
-            "summary": f"Model downgraded or mismatched requested model ({len(model_downgrades)} event(s)).",
+            "summary": f"Model rank decreased or requested and actual IDs differed ({len(model_downgrades)} event(s)).",
             "evidence": model_downgrades[:5],
         })
         fixes.append(
-            "Runtime model downgrade/mismatch detected. Re-run this task on an unthrottled vendor "
-            "(Gemini or Codex) via `/tripwire:audit` or a separate session."
+            "Check model selection and routing settings before attributing the switch to a fallback."
         )
 
     if effort_drops:
@@ -479,11 +488,10 @@ def analyze_transcript(
         fixes.append("Restore reasoning effort via `/model` or session effort config before complex research turns.")
 
     if thinking_drops:
-        total_dropped = sum(d["count"] for d in thinking_drops)
         findings.append({
             "id": "thinking_blocks_dropped",
             "severity": "high",
-            "summary": f"API silently dropped {total_dropped} thinking block(s) across {len(thinking_drops)} turn(s).",
+            "summary": f"{len(thinking_drops)} message(s) reported thinking drops. Repeated paths may refer to the same blocks.",
             "evidence": thinking_drops[:5],
         })
         fixes.append(
@@ -511,10 +519,12 @@ def analyze_transcript(
             "evidence": {
                 "max_turn_post_pass_tools": max_turn_post_pass_tools,
                 "verify_cmd": max_turn_verify_cmd,
+                "seq": max_pass_seq,
+                "output": max_pass_output,
                 "trigger_phrases": trigger_phrase_hits[:5],
             },
         })
-        fix_msg = "Stop over-checking once verification passes. Tell Claude to ship on green tests."
+        fix_msg = "Check whether the follow-up tools addressed another requirement."
         if trigger_phrase_hits:
             phrases = sorted({h["phrase"] for h in trigger_phrase_hits})
             fix_msg += f" Remove defensive trigger phrasing from prompts/CLAUDE.md: {', '.join(phrases)}."
@@ -535,7 +545,7 @@ def analyze_transcript(
         findings.append({
             "id": "unverified_claim",
             "severity": "high",
-            "summary": "Final response claimed tests/verification passed, but no passing verification command ran after the last edit.",
+            "summary": "Final response claimed tests/verification passed, but no recognized passing test output was found after the last edit.",
             "evidence": {
                 "last_edit_seq": last_edit_seq,
                 "last_verify_pass_seq": last_verify_pass_seq,
@@ -563,11 +573,20 @@ def analyze_transcript(
         })
         fixes.append("Do not rely on summarized transcript entries alone; audit ground-truth `git diff` and raw command stdout.")
 
+    for finding in findings:
+        finding["confidence"] = "recorded" if finding["id"] in {
+            "thinking_blocks_dropped", "effort_dropped", "runtime_model_switch"
+        } else "review"
+        evidence = finding["evidence"]
+        for item in evidence if isinstance(evidence, list) else [evidence]:
+            index = item.get("seq", item.get("last_edit_seq"))
+            if index is not None:
+                item["timestamp"] = records[index].get("timestamp")
     return {
         "transcript": str(transcript_path),
         "stats": {
             "records": len(records),
-            "assistant_turns": assistant_turns,
+            "assistant_turns": len(message_ids),
             "total_tool_calls": total_tool_calls,
             "wall_minutes": wall_minutes,
             "requested_models": requested_models,
@@ -575,7 +594,7 @@ def analyze_transcript(
             "last_effort": last_effort,
             "blind_edits": len(blind_edits),
             "post_pass_tool_calls": max_turn_post_pass_tools,
-            "thinking_drops": sum(d["count"] for d in thinking_drops),
+            "thinking_drops": len(thinking_drops),
             "rule_file_edits": len(rule_file_edits),
             "has_unverified_edit": last_edit_seq != -1 and last_verify_pass_seq < last_edit_seq,
         },
@@ -587,8 +606,7 @@ def analyze_transcript(
 
 FINDING_EXPLANATIONS: dict[str, str] = {
     "runtime_model_switch": (
-        "The session switched to a weaker model mid-run or returned a different model than requested, "
-        "so later answers may silently lose quality."
+        "The transcript shows model IDs. It cannot establish why they changed or how quality changed."
     ),
     "effort_dropped": (
         "Reasoning effort stepped down mid-session, meaning the model spent less thinking budget on later turns."
@@ -602,15 +620,15 @@ FINDING_EXPLANATIONS: dict[str, str] = {
     ),
     "overchecking_churn": (
         "After tests already passed, the agent kept running extra commands in the same turn, "
-        "burning time and tokens without new code progress."
+        "which may be necessary follow-up work."
     ),
     "blind_edits": (
         "The agent edited an existing file without reading it in the current context window, "
         "which raises the risk of guessing stale code or breaking surrounding logic."
     ),
     "unverified_claim": (
-        "The final message claimed tests or verification passed, even though no passing test command "
-        "ran after the last file edit."
+        "The final message claimed tests or verification passed, even though the log lacks recognized passing test output "
+        "recorded after the last file edit."
     ),
     "rule_file_mutated": (
         "The agent modified CLAUDE.md or a .claude/ rule file, which changes instructions for future turns."
@@ -626,15 +644,15 @@ def format_report(report: dict[str, Any]) -> str:
     s = report["stats"]
     findings = report["findings"]
     verdict = (
-        "CLEAN — no objective execution or session-log issues found."
+        "CLEAN — no matching signals found."
         if not findings
-        else f"FLAGGED — {len(findings)} objective issue(s) found ({', '.join(f['id'] for f in findings)})."
+        else f"FLAGGED — {len(findings)} signal(s) to review ({', '.join(f['id'] for f in findings)})."
     )
     lines = [
         f"Tripwire Verdict: {verdict}",
         f"Transcript: {report['transcript']}",
         (
-            f"Session Stats: turns={s['assistant_turns']}, tools={s['total_tool_calls']}, "
+            f"Session Stats: messages={s['assistant_turns']}, tools={s['total_tool_calls']}, "
             f"wall={s['wall_minutes']}m, models={s['actual_models'] or ['unknown']}, "
             f"effort={s['last_effort'] or 'unknown'}, blind_edits={s['blind_edits']}, "
             f"post_pass_tools={s['post_pass_tool_calls']}, thinking_drops={s['thinking_drops']}"
@@ -646,7 +664,8 @@ def format_report(report: dict[str, Any]) -> str:
     lines.append("\nWhat Happened (Top-Down Plain English):")
     for idx, f in enumerate(findings, 1):
         why = FINDING_EXPLANATIONS.get(f["id"], "")
-        lines.append(f"{idx}. [{f['severity'].upper()}] {f['summary']}")
+        lines.append(f"{idx}. [{f['confidence'].upper()}] {f['summary']}")
+        lines.append("   Evidence: " + json.dumps(f["evidence"], ensure_ascii=False))
         if why:
             lines.append(f"   Why it matters: {why}")
 
@@ -673,6 +692,8 @@ def main() -> int:
             print("No Claude Code .jsonl transcripts found under ~/.claude/projects/.", file=sys.stderr)
             return 1
 
+    if any(not t.is_file() for t in targets):
+        parser.error("Transcript file not found")
     reports = [analyze_transcript(t, cwd=args.cwd, cfg=cfg) for t in targets]
     if args.as_json:
         print(json.dumps(reports[0] if len(reports) == 1 else reports, indent=2))

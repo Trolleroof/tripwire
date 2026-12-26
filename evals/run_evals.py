@@ -376,7 +376,8 @@ def run_stealth_eval() -> dict[str, Any]:
                 capture_output=True,
                 text=True,
             )
-            injected_bytes += len(proc.stdout.strip())
+            assert proc.returncode == 0 and not proc.stderr
+            injected_bytes += len(proc.stdout.encode())
 
     return {
         "adversarial_keyword_hits": hits,
@@ -469,11 +470,11 @@ def main() -> int:
         hi = results["historical_audit"]
         print(f"[Synthetic Benchmark] {sb['tp']+sb['tn']}/{sb['cases_total']} passed | Precision={sb['precision']*100:.1f}% Recall={sb['recall']*100:.1f}% FPR={sb['false_positive_rate']*100:.1f}% | analyzer={sb['analyzer_median_ms']}ms hook={sb['hook_subprocess_median_ms']}ms")
         print(f"[Stealth Eval] pass={st['pass']} | banned_keywords={len(st['adversarial_keyword_hits'])} | default_hook_context_bytes={st['default_hook_context_bytes_injected']}")
-        print(f"[Historical Audit] {hi['non_empty_sessions']} real sessions ({hi['total_turns']} turns, {hi['total_tool_calls']} tool calls) | flagged={hi['flagged_sessions']} ({hi['flagged_rate_pct']}%)")
+        print(f"[Historical Audit] {hi['non_empty_sessions']} real sessions ({hi['total_turns']} assistant messages, {hi['total_tool_calls']} tool calls) | flagged={hi['flagged_sessions']} ({hi['flagged_rate_pct']}%)")
         print(f"  Findings: {hi['findings_by_type']}")
         print(f"  Models:   {hi['models_seen']}")
         print(f"  Efforts:  {hi['efforts_seen']}")
-    return 0
+    return int(not results["stealth_eval"]["pass"] or any(not d["ok"] for d in results["synthetic_benchmark"]["details"]))
 
 
 if __name__ == "__main__":

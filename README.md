@@ -1,77 +1,41 @@
 # Tripwire
 
-See how Claude Code is sandbagging your ML research, and work through how to fix it.
+Is Claude Code sandbagging your ML research? Check the logs, see what happened, and figure out how to fix it.
 
-I kept seeing people on X argue about whether Claude Code was sandbagging ML work or just making normal agent mistakes. Trying to judge that by feel doesn't really work, because once you suspect a model is slacking you start seeing patterns everywhere. So I built a small Claude Code plugin that reads the local `.jsonl` session transcripts and logs what actually happened, without guessing at intent or tipping Claude off that hooks are running.
+I wanted to see how often Claude told me tests passed without running them. The first version flagged six sessions. When I checked the actual output, all six had passing tests. In one case, Bun reported 216 passes and zero failures. My parser had missed the format.
 
-One thing I noticed early on was that my first prototype was way too noisy. It flagged multi-hour sessions as "churn" just because a terminal sat open, treated user model upgrades as downgrades, and matched the word "safeguard" in normal prose. The fix was stripping out all of the vibes-based heuristics and limiting Tripwire to binary facts that are directly verifiable in the logs, plus two opt-in checks when you actually want to dig deeper into a training run or a diff.
+So I changed Tripwire to show the evidence behind each flag. You can check the command and output yourself before deciding whether anything needs fixing.
 
----
+## How I use it
 
-## What it does
+- **`/tripwire:watch`** checks the latest session in this project. It shows model and effort changes, thinking-drop notices, edits without a recorded read, and tool calls after a passing check. The three hooks log findings locally in `.claude/tripwire-audit.jsonl` and stay quiet by default.
+- **`/tripwire:smoke`** compares a short training run against a saved baseline. Have your command print `step_time_ms`, `trainable_params` and `grad_norm`. Automatic runs need local approval for the exact directory and command. Re-enable them after upgrading from 0.1.0.
+- **`/tripwire:audit`** previews a tracked Git diff, design files and selected numeric smoke metrics before asking to send them to Gemini or Codex. Review the payload for sensitive content. Filename filters can miss secrets in source code.
+- **`/tripwire:explain`** walks through the problem, the proposed fix and how to check whether it worked.
 
-Tripwire is a lightweight Claude Code plugin (3 silent hooks and 4 slash commands). It adds about 184 tokens always-on, and the hooks run harness-only with 0 bytes injected into Claude's context by default, so Claude has no reason to get defensive or change how it behaves.
+## What I found in 100 sessions
 
-Here are the main features:
+I reran the analyzer on 100 recent local sessions covering 6,919 assistant messages and 7,076 tool calls. Half had at least one flag. These counts overlap.
 
-### 1. Silent session logging + `/tripwire:watch`
-Hooks run on `PreToolUse`, `PostToolUse`, and `Stop`, writing structured events to `.claude/tripwire-audit.jsonl` in the background. When you run `/tripwire:watch` (or call `watch_session.py` directly), it inspects your `.jsonl` transcripts for concrete issues:
+- 8 sessions showed a lower-ranked model or a mismatch with the requested model. 8 showed an effort decrease.
+- 6 had thinking-drop notices. Multiple transcript rows can describe a single response, so I count affected messages. My earlier claim of 912 distinct lost blocks was wrong.
+- 28 had at least six more tool calls after a passing check in the same turn. Some of those calls may have been necessary.
+- 15 had edits without a recorded read or prior write. 21 touched rules or memory files.
+- 0 ended with a recognized verification claim that lacked matching test evidence.
 
-- **Dropped thinking blocks (`thinking_blocks_dropped`):** Catches when the API silently strips prior thinking blocks via `input_transformations` (for example `prefix_binding_mismatch`), which can make the model lose earlier reasoning mid-session.
-- **Model downgrades (`runtime_model_switch`):** Catches mid-session drops to a weaker model (like Opus to Sonnet) or requested-vs-actual model mismatches, while ignoring user-initiated upgrades.
-- **Effort drops (`effort_dropped`):** Catches when `output_config.effort` steps down mid-run (like `high` to `medium` or `low`).
-- **Over-checking churn (`overchecking_churn`):** Catches when Claude keeps burning extra tool calls in the same turn after tests already passed, and flags literal prompt phrases like `"bit-identical"` that tend to trigger defensive looping.
-- **Blind edits (`blind_edits`):** Catches `Edit` / `MultiEdit` calls on existing files that were never read in the current context window.
-- **Unverified claims (`unverified_claim`):** Catches responses that say `"all tests pass"` or `"verified"` when no passing test command actually ran after the last edit.
-- **Rule-file edits & trace anomalies (`rule_file_mutated`, `trace_integrity_anomaly`):** Flags edits to `CLAUDE.md` / `.claude/` and stripped or orphaned tool entries in the JSONL log.
-
-### 2. Opt-in ML smoke-profile gate (`/tripwire:smoke`)
-Disabled by default, and it always asks you to confirm before running anything. You point it at a fast dry run (like 5 training steps or a micro-benchmark), and it compares `step_time_ms` (or wall time), `trainable_params`, and `grad_norm` against a saved git baseline. This is meant to catch things like accidentally frozen layers, dropped caching, or slower grad-accumulation loops before you spend real GPU hours.
-
-### 3. Opt-in cold cross-vendor diff review (`/tripwire:audit`)
-Dry-run by default, and it always previews the exact file list and asks before sending anything out. It strips out the entire Claude conversation, excludes `.env` and secret-like files, and hands only your design doc + raw `git diff` + optional smoke metrics to `gemini` or `codex` CLI. That way a second model with zero shared chat bias checks whether the implementation actually matches your spec.
-
-### 4. Top-down plain-English explanations (`/tripwire:explain`)
-Every Tripwire command (and `/tripwire:explain` on its own) formats findings from the top down: one-line verdict, what broke and why it happens under the hood, the mental model, the concrete fix, and a short two-sentence summary you could repeat to a teammate.
-
----
-
-## What I saw across 100 real Claude Code sessions
-
-I ran `evals/run_evals.py --history-limit 100` against my own last 100 local Claude Code sessions (16,084 turns, 8,857 tool calls). Out of those 100 sessions, 56 had at least one objective finding:
-
-- **5 sessions** had the API silently drop thinking blocks (`prefix_binding_mismatch`). The worst one dropped **912 thinking blocks across 16 turns**.
-- **12 sessions** had mid-session model downgrades (for example `claude-opus-5-5` dropping to `claude-sonnet-5-5`).
-- **8 sessions** had mid-session reasoning effort drops (`high` down to `medium` or `low`).
-- **20 sessions** hit same-turn over-checking churn (6+ extra tool calls after tests had already passed).
-- **21 sessions** had blind edits to existing files that weren't read in active context.
-- **6 sessions** claimed tests passed with no passing test run after the final edit.
-- **25 sessions** edited `CLAUDE.md` or `.claude/` files.
-
-One honest limitation: a log file can tell you *that* a model downgraded or effort dropped, not whether it was a quota fallback, a manual `/model` switch, or something else. Tripwire sticks to reporting what happened in the transcript and diffs rather than pretending to prove intent.
-
-On the 20-case synthetic eval suite (`evals/run_evals.py`), it hits 20/20 (100% precision, 100% recall, 0% false positives across 9 failure modes and 11 hard negatives), with ~0.1 ms analyzer latency and ~34 ms hook latency.
-
----
-
-## How to best use it
-
-1. **Leave it installed in the background.** By default hooks are completely silent and only log to `.claude/tripwire-audit.jsonl`, so it won't slow you down or perturb Claude.
-2. **Run `/tripwire:watch` when a session feels off.** You'll immediately see if thinking blocks got dropped, effort stepped down, or Claude started making blind edits or spinning after passing tests.
-3. **Use `/tripwire:smoke` on training or kernel repos.** Record a baseline before a big refactor so you catch frozen params or 2x slower step times on a 5-step dry run instead of an overnight run.
-4. **Use `/tripwire:audit` before trusting a big ML diff.** Let Gemini or Codex read the raw `git diff` against your `DESIGN.md` / `PLAN.md` cold, without Claude's chat history convincing it everything looks fine.
-5. **Use `/tripwire:explain` when you want the big picture fast.** Good for turning a messy diff or audit report into something you can understand and explain in 30 seconds.
-
----
+These are my own sessions across projects. The logs can't tell me why a model changed or whether the change hurt my results. Shell edits, custom test runners and truncated logs can still fool the analyzer.
 
 ## Installation
+
+Requires Claude Code, Git and Python 3.9 or newer.
 
 ### Option 1: Auto-load in every Claude Code session (recommended)
 Clone the repo and copy it into `~/.claude/skills/tripwire` (Claude Code automatically loads plugins in `~/.claude/skills/` as `tripwire@skills-dir`):
 
 ```bash
 git clone https://github.com/Trolleroof/tripwire.git
-cp -R tripwire ~/.claude/skills/tripwire
+mkdir -p ~/.claude/skills/tripwire
+cp -R tripwire/. ~/.claude/skills/tripwire/
 claude plugin details tripwire@skills-dir
 ```
 
@@ -92,6 +56,9 @@ python3 ~/.claude/skills/tripwire/evals/run_evals.py --history-limit 50
 ```
 
 ---
+
+<details>
+<summary>Optional configuration</summary>
 
 ## Optional project config (`.tripwire.json`)
 
@@ -125,7 +92,9 @@ Put `.tripwire.json` in your repo root (or `~/.claude/tripwire.json`) to overrid
 
 ---
 
-## For Agents (Machine-Readable Quick Reference)
+</details>
+
+## For agents
 
 - **Plugin manifest:** `.claude-plugin/plugin.json` (`name: "tripwire"`, Claude Code v2.1+ plugin layout).
 - **Install target:** Copy directory (do not symlink outside directory) to `~/.claude/skills/tripwire`.

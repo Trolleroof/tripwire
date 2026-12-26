@@ -22,7 +22,7 @@ from common import (
     load_jsonl_records,
     normalize_path,
 )
-from smoke_gate import run_smoke_check
+from smoke_gate import approval_path, run_smoke_check
 from watch_session import EDIT_TOOLS, READ_TOOLS, analyze_transcript
 
 SKIP_TEST_RE = re.compile(
@@ -58,6 +58,8 @@ def _file_was_read_in_transcript(transcript_path: str, target_norm: str, cwd: st
     read_files: set[str] = set()
     created_files: set[str] = set()
     for rec in records:
+        if rec.get("type") == "api-request-blob":
+            continue
         if rec.get("type") in ("summary", "compact_boundary") or rec.get("subtype") == "compact_boundary":
             read_files.clear()
             continue
@@ -197,7 +199,14 @@ def handle_stop(payload: dict[str, Any]) -> int:
                 )
 
     smoke_cfg = cfg.get("smoke_gate") or {}
-    if smoke_cfg.get("enabled") and smoke_cfg.get("command"):
+    command = smoke_cfg.get("command")
+    approved = False
+    if smoke_cfg.get("enabled") and isinstance(command, str) and command:
+        try:
+            approved = approval_path(cwd, command).read_bytes() == b"approved"
+        except OSError:
+            pass
+    if approved:
         smoke_res = run_smoke_check(cwd=cwd, cfg=cfg)
         append_audit_event(
             cwd,
